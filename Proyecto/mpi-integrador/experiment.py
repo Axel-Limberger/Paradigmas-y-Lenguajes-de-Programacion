@@ -154,11 +154,13 @@ def run_real(procs_list, reps, project_dir, level, hostfile=None):
     for P in procs_list:
         seq, par, tot, oks = [], [], [], []
         for _ in range(reps):
-            cmd = ["mpirun", "--oversubscribe"]
             if hostfile:
-                cmd += ["--hostfile", hostfile]
-            cmd += ["-np", str(P), sys.executable, "main.py",
-                    "--compare", "--level", str(level)]
+                # Reutilizar el lanzador distribuido (Tailscale y rutas por nodo).
+                cmd = ["bash", "run_cluster.sh", str(P), hostfile,
+                       "--level", str(level)]
+            else:
+                cmd = ["mpirun", "--oversubscribe", "-np", str(P),
+                       sys.executable, "main.py", "--compare", "--level", str(level)]
             r = subprocess.run(cmd, cwd=project_dir, capture_output=True, text=True)
             if r.returncode != 0:
                 raise RuntimeError(
