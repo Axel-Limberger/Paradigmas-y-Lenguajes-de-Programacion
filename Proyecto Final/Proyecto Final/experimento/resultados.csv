@@ -1,0 +1,6 @@
+procesos,t_compresion_secuencial_s,t_compresion_paralela_s,speedup,eficiencia,t_total_wall_s,reconstruccion_ok
+1,1.124596,1.274394,0.882,0.882,5.562046,True
+2,1.100630,0.607282,1.812,0.906,4.733215,True
+4,1.245235,0.362270,3.437,0.859,5.010456,True
+8,1.157623,0.209718,5.520,0.690,4.169513,True
+16,1.114079,0.190882,5.836,0.365,4.077364,True
