@@ -1,0 +1,545 @@
+# Compresión paralela de imágenes con MPI
+
+**Trabajo práctico integrador — Paradigmas y Lenguajes de Programación — Grupo 01**
+
+Guía para ejecutar el proyecto en una computadora o de forma distribuida entre dos computadoras conectadas por Internet mediante Tailscale, sin necesidad de compartir una red LAN.
+
+El programa divide una imagen en franjas horizontales, distribuye los datos mediante MPI, comprime cada franja con `zlib` y reconstruye la imagen en el proceso maestro, verificando su integridad.
+
+## 1. Equipos y requisitos
+
+| Dato | PC 1 (maestro y trabajador) | PC 2 (trabajador) |
+| --- | --- | --- |
+| Host | `HPJuanma` | Confirmar con `hostname` |
+| Usuario | `jmveron` | Confirmar con `whoami` |
+| IP Tailscale | `100.100.9.74` | `100.103.42.53` |
+| Ruta común de ejecución | `/opt/pylp-mpi` | `/opt/pylp-mpi` |
+
+Las IP son las utilizadas anteriormente; deben confirmarse antes de ejecutar. Se supone que ambas computadoras utilizan Ubuntu, Linux Mint o una distribución compatible con APT y systemd.
+
+**PC 1** inicia todas las ejecuciones MPI. **PC 2** solamente debe mantener activos los servicios necesarios y disponer del código y sus dependencias. No se ejecuta `mpirun` simultáneamente en los dos equipos.
+
+## 2. Configuración inicial (una sola vez)
+
+Si ya realizaron estas configuraciones, pasar directamente a la sección 3.
+
+### 2.1. Instalar dependencias — ambas computadoras
+
+```bash
+sudo apt update
+sudo apt install -y git python3 openmpi-bin libopenmpi-dev \
+  python3-mpi4py python3-pil openssh-server openssh-client curl
+```
+
+Verificar:
+
+```bash
+python3 --version
+mpirun --version
+/usr/bin/python3 -c 'from mpi4py import MPI; import PIL, zlib; print(MPI.Get_library_version()); print("Pillow:", PIL.__version__); print("zlib:", zlib.ZLIB_VERSION)'
+lscpu
+```
+
+Utilizar preferentemente la misma versión de OpenMPI en ambas computadoras. `zlib` forma parte de la biblioteca estándar de Python. No se requiere Matplotlib: `experiment.py` genera gráficos con Pillow.
+
+### 2.2. Instalar y configurar Tailscale — ambas computadoras
+
+Si todavía no está instalado:
+
+```bash
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo systemctl start tailscaled
+sudo tailscale up
+```
+
+Autenticarse e incorporar ambos equipos a la misma red privada de Tailscale (tailnet). Se puede invitar al compañero desde <https://login.tailscale.com/admin/users> sin compartir credenciales.
+
+```bash
+tailscale status
+tailscale ip -4
+```
+
+Verificar que ambos dispositivos estén autorizados para comunicarse. Si aparece `no matching peer`, comprobar la tailnet, las IP y los permisos antes de continuar.
+
+### 2.3. Configurar SSH — ambas computadoras y PC 1
+
+**En ambas computadoras:**
+
+```bash
+sudo systemctl start ssh.socket ssh.service
+whoami
+hostname
+```
+
+Si la distribución no dispone de `ssh.socket`, utilizar solamente `sudo systemctl start ssh.service`.
+
+**En PC 1:** reemplazar `USUARIO_COMPANERO` por el usuario real de PC 2 en los siguientes comandos.
+
+```bash
+ssh USUARIO_COMPANERO@100.103.42.53
+```
+
+La primera vez, verificar la huella del host remoto antes de aceptarla. Una vez conectado, comprobar `hostname` y regresar a la terminal local con `exit`.
+
+Comprobar si ya existe una clave pública:
+
+```bash
+ls -la ~/.ssh/
+```
+
+Si no existe una clave Ed25519 que puedan utilizar, generarla (no sobrescribir claves existentes):
+
+```bash
+ssh-keygen -t ed25519
+```
+
+Copiar únicamente la clave pública a PC 2:
+
+```bash
+ssh-copy-id -i ~/.ssh/id_ed25519.pub USUARIO_COMPANERO@100.103.42.53
+```
+
+Si la clave tiene frase de paso, cargarla en `ssh-agent` antes de las pruebas no interactivas:
+
+```bash
+eval "$(ssh-agent -s)"
+ssh-add ~/.ssh/id_ed25519
+```
+
+Si los usuarios de ambas computadoras son distintos, configurar el usuario remoto que debe utilizar MPI. En PC 1:
+
+```bash
+nano ~/.ssh/config
+```
+
+Agregar o actualizar este bloque, conservando las demás entradas del archivo:
+
+```sshconfig
+Host 100.103.42.53
+    User USUARIO_COMPANERO
+    IdentityFile ~/.ssh/id_ed25519
+```
+
+```bash
+chmod 600 ~/.ssh/config
+ssh -o BatchMode=yes 100.103.42.53 hostname
+```
+
+Debe aparecer el nombre de PC 2 sin solicitar contraseña. Si los usuarios son iguales, el bloque de configuración puede omitirse siempre que SSH funcione sin indicar el usuario. Para un clúster de dos nodos lanzado desde PC 1, empezar probando PC 1 → PC 2; si el entorno de ejecución exige SSH entre nodos en sentido inverso, repetir la configuración correspondiente desde PC 2 con su propia clave pública (nunca copiar claves privadas).
+
+### 2.4. Preparar el proyecto — ambas computadoras
+
+Si todavía no clonaron el repositorio:
+
+```bash
+mkdir -p ~/proyectos
+cd ~/proyectos
+git clone https://github.com/jorgefk28/PyLP---Integrador---G-01.git
+```
+
+Entrar al directorio del código y crear una ruta común para los dos nodos:
+
+```bash
+cd ~/proyectos/PyLP---Integrador---G-01/"Proyecto Final"
+sudo mkdir -p /opt/pylp-mpi
+sudo chown "$(id -un):$(id -gn)" /opt/pylp-mpi
+cp main.py experiment.py /opt/pylp-mpi/
+```
+
+**Solo en PC 1**, desde el mismo directorio, copiar la imagen de prueba:
+
+```bash
+cp imagen.jpg /opt/pylp-mpi/
+```
+
+Si no está presente, colocar la imagen elegida con el nombre `imagen.jpg`. Para reproducir el informe, utilizar la misma imagen 4K de 3840 × 2160 píxeles.
+
+**En ambas computadoras:**
+
+```bash
+cd /opt/pylp-mpi
+sha256sum main.py experiment.py
+```
+
+Los hashes deben coincidir. Repetir la copia en ambos equipos si se modifica el código original. No hace falta un sistema de archivos compartido: solamente el rank 0 lee y guarda las imágenes.
+
+### 2.5. Crear el hostfile — solo PC 1
+
+```bash
+cd /opt/pylp-mpi
+nano hostfile
+```
+
+Contenido (actualizar las IP si cambiaron):
+
+```text
+100.100.9.74 slots=2
+100.103.42.53 slots=2
+```
+
+Guardar con `Ctrl+O`, Enter y `Ctrl+X`. Se asignan dos slots por computadora para ejecutar hasta cuatro procesos en total. Comprobar que cada equipo tenga recursos suficientes.
+
+### 2.6. Revisar el firewall — ambas computadoras
+
+Si utilizan UFW:
+
+```bash
+sudo ufw status
+```
+
+Si UFW está activo y bloquea la comunicación necesaria, autorizar únicamente al otro nodo por la interfaz de Tailscale. Estas reglas permiten el tráfico entrante de ese nodo, incluidos los puertos dinámicos de MPI; aplicarlas solo entre equipos de confianza y con autorización de sus usuarios.
+
+**PC 1:**
+
+```bash
+sudo ufw allow in on tailscale0 from 100.103.42.53
+```
+
+**PC 2:**
+
+```bash
+sudo ufw allow in on tailscale0 from 100.100.9.74
+```
+
+No desactivar el firewall ni abrir puertos en los routers. Las políticas de acceso de la tailnet también deben permitir SSH y las comunicaciones TCP necesarias entre ambos nodos. Si UFW no bloquea el tráfico, no es necesario agregar reglas.
+
+## 3. Iniciar los servicios (cada jornada)
+
+**En ambas computadoras:**
+
+```bash
+sudo systemctl start tailscaled
+sudo tailscale up
+sudo systemctl start ssh.socket ssh.service
+```
+
+Verificar:
+
+```bash
+systemctl is-active tailscaled ssh.socket ssh.service
+tailscale status
+tailscale ip -4
+```
+
+Si no existe `ssh.socket`, iniciar y comprobar únicamente `ssh.service` junto con `tailscaled`.
+
+**PC 1:**
+
+```bash
+tailscale ping 100.103.42.53
+ssh -o BatchMode=yes 100.103.42.53 hostname
+```
+
+**PC 2:**
+
+```bash
+tailscale ping 100.100.9.74
+```
+
+Un `pong` confirma comunicación mediante Tailscale; el comando SSH comprueba adicionalmente que es posible iniciar comandos remotos sin intervención manual. Si Tailscale usa un relay DERP, registrar ese dato, ya que puede afectar el rendimiento.
+
+## 4. Comprobar MPI — solo PC 1
+
+```bash
+cd /opt/pylp-mpi
+ls -lh main.py experiment.py imagen.jpg hostfile
+mpirun -np 2 hostname
+mpirun -np 2 /usr/bin/python3 -c 'from mpi4py import MPI; c=MPI.COMM_WORLD; print(c.Get_rank(), c.allgather(c.Get_rank()))'
+```
+
+### 4.1. Seleccionar la configuración de red según la versión de OpenMPI
+
+Los comandos siguientes utilizan arrays de Bash y seleccionan la interfaz `tailscale0` para las comunicaciones de control y datos. Ejecutar **solo uno** de los bloques, en la terminal de PC 1.
+
+**OpenMPI 5.x (PRRTE):**
+
+```bash
+MPI_RED=(--prtemca oob_tcp_if_include tailscale0 \
+  --mca pml ob1 --mca btl_tcp_if_include tailscale0)
+```
+
+**OpenMPI 4.x (ORTE):**
+
+```bash
+MPI_RED=(--mca oob_tcp_if_include tailscale0 \
+  --mca pml ob1 --mca btl_tcp_if_include tailscale0)
+```
+
+Estos ajustes dependen de la versión instalada y todavía deben validarse en los equipos reales. No mezclar OpenMPI 4 y 5 entre nodos. Si se abre otra terminal, volver a definir `MPI_RED`.
+
+### 4.2. Probar el lanzamiento remoto y el intercambio de datos
+
+```bash
+mpirun --hostfile hostfile --map-by node "${MPI_RED[@]}" -np 2 hostname
+```
+
+Deben aparecer dos nombres de host diferentes.
+
+```bash
+mpirun --hostfile hostfile --map-by node "${MPI_RED[@]}" \
+  -np 2 /usr/bin/python3 -c 'from mpi4py import MPI; c=MPI.COMM_WORLD; print("Rank:", c.Get_rank(), "Host:", MPI.Get_processor_name(), "Datos:", c.allgather(c.Get_rank()), flush=True)'
+```
+
+Salida ilustrativa (el orden de las líneas puede variar):
+
+```text
+Rank: 0 Host: HPJuanma Datos: [0, 1]
+Rank: 1 Host: PCCompanero Datos: [0, 1]
+```
+
+Confirmar que rank 0 esté en PC 1, donde está la imagen, y rank 1 en PC 2. Esta comprobación es necesaria porque `hostname` por sí solo demuestra el lanzamiento remoto, no el intercambio de datos MPI.
+
+## 5. Ejecutar el programa — solo PC 1
+
+Desde `/opt/pylp-mpi` y con `MPI_RED` definido para las ejecuciones distribuidas.
+
+### 5.1. Ejecución secuencial
+
+```bash
+/usr/bin/python3 main.py --baseline --level 6
+```
+
+### 5.2. Ejecución paralela local
+
+```bash
+mpirun -np 2 /usr/bin/python3 main.py --compare --level 6
+mpirun -np 4 /usr/bin/python3 main.py --compare --level 6
+```
+
+Opcionalmente, para evaluar ocho o dieciséis procesos si los recursos lo permiten:
+
+```bash
+mpirun --oversubscribe -np 8 /usr/bin/python3 main.py --compare --level 6
+mpirun --oversubscribe -np 16 /usr/bin/python3 main.py --compare --level 6
+```
+
+`--oversubscribe` permite superar los slots disponibles, pero no añade núcleos físicos. Registrar si se utiliza.
+
+### 5.3. Ejecución distribuida: dos computadoras y dos procesos
+
+```bash
+mpirun --hostfile hostfile --map-by node "${MPI_RED[@]}" \
+  -np 2 /usr/bin/python3 main.py --compare --level 6
+```
+
+### 5.4. Ejecución distribuida: dos computadoras y cuatro procesos
+
+```bash
+mpirun --hostfile hostfile --map-by node "${MPI_RED[@]}" \
+  -np 4 /usr/bin/python3 main.py --compare --level 6
+```
+
+| Prueba | Procesos PC 1 | Procesos PC 2 | Total |
+| --- | ---: | ---: | ---: |
+| Secuencial | 1 | 0 | 1 |
+| Paralela local | 2 | 0 | 2 |
+| Paralela local | 4 | 0 | 4 |
+| Distribuida | 1 | 1 | 2 |
+| Distribuida | 2 | 2 | 4 |
+
+En la salida comprobar los nombres de ambos hosts, la distribución de ranks y `Reconstrucción correcta: True`.
+
+### 5.5. Verificar la imagen reconstruida
+
+```bash
+xdg-open imagen.jpg
+xdg-open imagen_reconstruida.png
+```
+
+Verificación independiente de los píxeles RGB:
+
+```bash
+/usr/bin/python3 -c 'from PIL import Image; a=Image.open("imagen.jpg").convert("RGB"); b=Image.open("imagen_reconstruida.png").convert("RGB"); print("Imagen idéntica:", a.size == b.size and a.tobytes() == b.tobytes())'
+```
+
+El programa sobrescribe `imagen_reconstruida.png` por defecto en cada ejecución paralela. Usar `--output nombre.png` en pruebas manuales si se desea conservar cada salida.
+
+## 6. Realizar los experimentos automatizados — solo PC 1
+
+El script `experiment.py` realiza varias repeticiones, calcula la mediana y genera tablas y gráficos. Usar `--mode real` para obtener mediciones MPI reales, no emuladas.
+
+### 6.1. Experimento local (una computadora)
+
+Desde `/opt/pylp-mpi`, sin variables MCA de Tailscale heredadas de pruebas anteriores:
+
+```bash
+/usr/bin/python3 experiment.py --mode real \
+  --procs 1,2,4,8,16 --reps 3 --level 6 \
+  --outdir experimento_local
+```
+
+Ajustar la lista de procesos a los recursos del equipo. El script incluye `--oversubscribe` en sus llamadas a `mpirun`.
+
+### 6.2. Experimento distribuido (dos computadoras)
+
+El script original no incorpora directamente los parámetros de Tailscale ni `--map-by node`. Se pueden pasar mediante variables de entorno MCA. Ejecutar el bloque que corresponda a la versión de OpenMPI en PC 1. Los paréntesis crean una subshell: las variables quedan limitadas al experimento y no afectan posteriores ejecuciones locales.
+
+**OpenMPI 5.x:**
+
+```bash
+(
+  export PRTE_MCA_oob_tcp_if_include=tailscale0
+  export PRTE_MCA_rmaps_default_mapping_policy=node
+  export OMPI_MCA_pml=ob1
+  export OMPI_MCA_btl_tcp_if_include=tailscale0
+  /usr/bin/python3 experiment.py --mode real \
+    --procs 2,4 --reps 3 --level 6 \
+    --hostfile hostfile --outdir experimento_distribuido
+)
+```
+
+**OpenMPI 4.x:**
+
+```bash
+(
+  export OMPI_MCA_oob_tcp_if_include=tailscale0
+  export OMPI_MCA_rmaps_base_mapping_policy=node
+  export OMPI_MCA_pml=ob1
+  export OMPI_MCA_btl_tcp_if_include=tailscale0
+  /usr/bin/python3 experiment.py --mode real \
+    --procs 2,4 --reps 3 --level 6 \
+    --hostfile hostfile --outdir experimento_distribuido
+)
+```
+
+**Importante:** usar `imagen.jpg` en el directorio de ejecución, porque la versión revisada de `experiment.py` no transmite `--input` a `main.py` en modo real. Verificar la distribución con las pruebas manuales de la sección 5, ya que el script no guarda los hosts de los ranks ni los tiempos individuales de Scatter y Gather en el CSV. Para mayor rigor, conservar las salidas de las pruebas distribuidas manuales.
+
+### 6.3. Consultar resultados
+
+```bash
+cat experimento_local/resultados.md
+cat experimento_distribuido/resultados.md
+ls -lh experimento_local/ experimento_distribuido/
+```
+
+En cada directorio de resultados se generan:
+
+- `resultados.csv`: tiempos y métricas en formato CSV.
+- `resultados.md`: tabla para incorporar al informe.
+- `speedup.png`: aceleración real frente a la ideal.
+- `tiempo.png`: tiempo de compresión paralela.
+
+```bash
+xdg-open experimento_distribuido/speedup.png
+xdg-open experimento_distribuido/tiempo.png
+```
+
+Los archivos de resultados se sobrescriben si se reutiliza el mismo directorio de salida. Elegir otro `--outdir` para conservar nuevas mediciones por separado.
+
+## 7. Evidencias para el informe
+
+Registrar o capturar:
+
+- Versiones de OpenMPI, Python, mpi4py y Pillow, CPU y cantidad de núcleos/hilos de cada nodo.
+- Conectividad por Tailscale (directa o mediante DERP).
+- Salida MPI mostrando ranks en ambos hosts.
+- Resultado de la verificación de integridad.
+- Tiempos de compresión secuencial y paralela, Scatter, Gather y tiempo total medido.
+- Archivos CSV, tablas y gráficos generados por los experimentos.
+
+El speedup reportado corresponde a la fase de compresión de las mismas franjas: `S = T_secuencial / T_paralelo`. La eficiencia es `E = S / p` (multiplicar por 100 para expresarla en porcentaje). El tiempo total medido no incluye la apertura/conversión inicial de la imagen ni la comparación secuencial posterior. Una ejecución distribuida puede ser más lenta globalmente que una local debido a la comunicación por Internet; eso también constituye un resultado válido del trabajo.
+
+## 8. Cerrar los servicios (ambas computadoras)
+
+Esperar a que termine MPI o cancelar la ejecución desde la terminal lanzadora con `Ctrl+C` si está bloqueada. Si se abrió una sesión SSH, salir con `exit`. Desde la terminal local de cada equipo:
+
+```bash
+sudo systemctl stop ssh.socket ssh.service
+sudo tailscale down
+sudo systemctl stop tailscaled
+```
+
+Verificar:
+
+```bash
+systemctl is-active tailscaled ssh.socket ssh.service
+```
+
+Resultado esperado si existen las tres unidades:
+
+```text
+inactive
+inactive
+inactive
+```
+
+Si `ssh.socket` no existe, detener únicamente `ssh.service`. Si se agregaron reglas UFW temporales, se pueden retirar al terminar el trabajo:
+
+**PC 1:**
+
+```bash
+sudo ufw delete allow in on tailscale0 from 100.103.42.53
+```
+
+**PC 2:**
+
+```bash
+sudo ufw delete allow in on tailscale0 from 100.100.9.74
+```
+
+No utilizar `tailscale logout` ni eliminar las claves SSH si se pretende volver a trabajar con la misma configuración. Detener los servicios no modifica su inicio automático al reiniciar el sistema. Si se desea impedir que se inicien al arrancar, revisar y deshabilitar las unidades correspondientes con `systemctl disable` (sin desinstalarlas).
+
+## 9. Resumen rápido de una jornada
+
+Una vez realizada la configuración inicial:
+
+**Ambas computadoras — activar:**
+
+```bash
+sudo systemctl start tailscaled
+sudo tailscale up
+sudo systemctl start ssh.socket ssh.service
+```
+
+**PC 2 — verificar y dejar encendida:**
+
+```bash
+tailscale ping 100.100.9.74
+```
+
+**PC 1 — comprobar y ejecutar (OpenMPI 5.x):**
+
+```bash
+tailscale ping 100.103.42.53
+ssh -o BatchMode=yes 100.103.42.53 hostname
+cd /opt/pylp-mpi
+mpirun --hostfile hostfile --map-by node \
+  --prtemca oob_tcp_if_include tailscale0 \
+  --mca pml ob1 --mca btl_tcp_if_include tailscale0 \
+  -np 4 /usr/bin/python3 main.py --compare --level 6
+```
+
+Para OpenMPI 4.x, sustituir `--prtemca oob_tcp_if_include` por `--mca oob_tcp_if_include`. Para ejecutar con dos procesos, cambiar `-np 4` por `-np 2`.
+
+**Ambas computadoras — cerrar:**
+
+```bash
+sudo systemctl stop ssh.socket ssh.service
+sudo tailscale down
+sudo systemctl stop tailscaled
+```
+
+## 10. Solución de problemas frecuentes
+
+| Problema | Qué comprobar |
+| --- | --- |
+| `no matching peer` | Misma tailnet, IP actual, dispositivos autorizados y políticas de acceso. |
+| `Connection refused` en SSH | Servicio/socket activo en PC 2, puerto de SSH y firewall. |
+| `Permission denied` en SSH | Usuario remoto, clave pública autorizada, permisos y `ssh -o BatchMode=yes`. |
+| Error `help-schizo-ompi.txt` al consultar la versión | Consultar `ompi_info --version` y `dpkg -l \| grep openmpi`. Puede tratarse de un problema de empaquetado; verificar también `mpirun -np 2 hostname`. |
+| `main.py` no encontrado | Código en la misma ruta `/opt/pylp-mpi` en ambos nodos. |
+| No se encuentra `imagen.jpg` | Imagen presente en el directorio de trabajo del rank 0; comprobar que sea PC 1. |
+| MPI se bloquea o no intercambia datos | Probar SSH y `allgather`, comprobar versiones MPI, políticas de red, interfaz `tailscale0` y firewall en ambos sentidos. |
+| Todos los ranks aparecen en la misma PC | Revisar `hostfile`, IP y `--map-by node`. |
+| Error de slots disponibles | Comprobar los slots y los recursos reales; no confundir sobreasignación con disponer de más núcleos. |
+| `ssh.socket` sigue activo al detener SSH | Ejecutar `sudo systemctl stop ssh.socket ssh.service`. |
+
+## Referencias y alcance
+
+- [OpenMPI 5 — configuración de redes TCP](https://docs.open-mpi.org/en/v5.0.x/tuning-apps/networking/tcp.html).
+- [OpenMPI 5 — parámetros MCA](https://docs.open-mpi.org/en/v5.0.9/mca.html).
+- [OpenMPI — preguntas frecuentes sobre TCP (versiones anteriores)](https://www.open-mpi.org/faq/?category=tcp).
+- [Tailscale — documentación](https://tailscale.com/kb).
+- Informe del grupo: *Compresión paralela de imágenes con MPI*, 2026, secciones 4–6 y anexos A–C.
+
+Esta guía reúne los pasos de preparación ya discutidos y los ajustes propuestos para ejecutar por Internet. Se revisó el código público de `main.py` y `experiment.py`, pero todavía no se ha confirmado la versión MPI de PC 2 ni ejecutado el clúster en los equipos reales. Las pruebas de conectividad, SSH y `allgather` deben completarse antes de considerar validada la configuración distribuida.
